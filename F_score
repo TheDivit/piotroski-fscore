@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+
+
+"""
+Piotroski F-Score pipeline using your balancesheet /pnl /cfs API schema.
+
+Requirements:
+    pip install pandas requests sqlalchemy
+
+Usage:
+    export API_KEY="your_key_here"
+    export API_BASE_URL="https://api.example.com"   # set to your API base
+    python piotroski_pipeline.py RELIANCE.NS TCS.NS
+
+What it does:
+ - fetches /balancesheet/{symbol}, /pnl/{symbol}, /cfs/{symbol}
+ - stores raw JSON into sqlite table `financials_raw`
+ - normalizes records[] -> a wide dataframe keyed by (symbol, fiscal_year)
+ - computes the 9 Piotroski binary signals and f_score
+ - stores results to sqlite table `fscore`
+"""
+
+
+import os
+import sys
+import json
+import time
+import logging
+from typing import List, Dict, Optional
+
+import requests
+import pandas as pd
+import numpy as np
+from sqlalchemy import create_engine, text
+
+# ---------- Configuration ----------
+# Read API key from standard env var name `API_KEY` (matches usage in README/usage)
+API_KEY = os.environ.get("API_KEY")
+# base URL for API; keep default but user should set API_BASE_URL
+API_BASE = os.environ.get("API_BASE_URL", "https://api.example.com")  # change to real base
+DB_URL = os.environ.get("FSCORE_DB_URL", "sqlite:///piotroski_fscore.db")
+
+# Release lag: only use fiscal-year data older than this many days (protect against lookahead)
+RELEASE_LAG_DAYS = int(os.environ.get("RELEASE_LAG_DAYS", "30"))
+
+# Logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("piotroski")
+
+# ---------- API helpers ----------
+# Use the x-api-key header (common for this API) and also include Authorization Bearer as a fallback.
+if API_KEY:
+    HEADERS = {"x-api-key": API_KEY, "Authorization": f"Bearer {API_KEY}"}
+else:
+    HEADERS = {}
+
+def _get(endpoint: str, params: Dict = None, timeout=30) -> Dict:
+    url = API_BASE.rstrip("/") + "/" + endpoint.lstrip("/")
+    try:
+        r = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        logger.error("API request failed: %s %s -> %s", url, params, e)
+        raise
+
+def fetch_balancesheet(symbol: str) -> Dict:
+    """Fetch balancesheet JSON for `symbol`"""
+    endpoint = f"balancesheet/{symbol}"
+    logger.info("Fetching balancesheet for %s", symbol)
+    return _get(endpoint)
+
+def fetch_pnl(symbol: str) -> Dict:
+    endpoint = f"pnl/{symbol}"
+    logger.info("Fetching pnl for %s", symbol)
+    return _get(endpoint)
+
+def fetch_cfs(symbol: str) -> Dict:
+    endpoint = f"cfs/{symbol}"
+    logger.info("Fetching cfs for %s", symbol)
+    return _get(endpoint)
+
+# ---------- Persistence helpers ----------
+engine = create_engine(DB_URL, echo=False, future=True)
+
+def save_raw_json(symbol: str, source: str, payload: Dict):
+    """Persist raw response JSON to DB for auditing"""
+    ts = int(time.time())
+    rec = {
+        "symbol": symbol,
+        "source": source,
+        "fetched_at": pd.to_datetime(ts, unit="s"),
+        "raw_json": json.dumps(payload)
+    }
+    df = pd.DataFrame([rec])
+    df.to_sql("financials_raw", engine, if_exists="append", index=False)
+    logger.debug("Saved raw JSON for %s %s", symbol, source)
+
+# ---------- Normalization ----------
+def records_to_df(records: List[Dict], symbol: str, source: str) -> pd.DataFrame:
+    """
+    Convert API records[] into DataFrame with canonical columns:
+    symbol, fiscal_year (int), date (str), plus all fields found in records
+    """
+    rows = []
+    for r in records:
+        # use calendarYear if present, otherwise derive from date
+        yr = r.get("calendarYear")
+        if yr is None:
+            d = r.get("date")
+            if d:
+                try:
+                    yr = pd.to_datetime(d).year
+                except Exception:
+                    yr = None
+        try:
+            fy = int(yr) if yr is not None else None
+        except Exception:
+            fy = None
+        row = dict(r)  # copy
+        row["symbol"] = symbol
+        row["fiscal_year"] = fy
+        row["source"] = source
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    # standardize column names for some known synonyms in your schema
+    col_map = {
+        "totalStockholdersEquity": "totalStockholdersEquity",
+        "totalEquity": "totalStockholdersEquity",   # normalized to single name
+        "totalAssets": "totalAssets",
+        "cashAndCashEquivalents": "cashAndCashEquivalents",
+        "netReceivables": "netReceivables",
+        "inventory": "inventory",
+        "longTermDebt": "longTermDebt",
+        "totalCurrentAssets": "totalCurrentAssets",
+        "totalCurrentLiabilities": "totalCurrentLiabilities",
+        # leave others untouched; we'll fetch with .get()
+    }
+    # (we will use df.get(key) later, so mapping is optional; keep as-is)
+    return df
+
+def build_financials_df(df_bs: pd.DataFrame, df_pnl: pd.DataFrame, df_cfs: pd.DataFrame) -> pd.DataFrame:
+    """Join BS, P&L, CFS on symbol + fiscal_year into a wide table"""
+    # prefer fiscal_year join; if fiscal_year is missing use date-year fallback
+    def prepare(df):
+        df2 = df.copy()
+        if "fiscal_year" not in df2.columns:
+            df2["fiscal_year"] = df2.get("date").apply(lambda d: pd.to_datetime(d).year if pd.notna(d) else None)
+        return df2
+
+    left = prepare(df_bs).set_index(["symbol", "fiscal_year"])
+    pnl = prepare(df_pnl).set_index(["symbol", "fiscal_year"])
+    cfs = prepare(df_cfs).set_index(["symbol", "fiscal_year"])
+
+    merged = left.join(pnl, how="outer", rsuffix="_pnl").join(cfs, how="outer", rsuffix="_cfs")
+    merged = merged.reset_index()
+    return merged
+
+# ---------- F-Score computation ----------
+def safe_div(a, b):
+    a = np.array(a, dtype=float)
+    b = np.array(b, dtype=float)
+    out = np.full_like(a, np.nan, dtype=float)
+    mask = (b != 0) & (~np.isnan(b))
+    out[mask] = a[mask] / b[mask]
+    return out
+
+def compute_fscore_df(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Compute nine Piotroski signals and f_score.
+    Uses conservative rules: any missing/NaN needed for a test => treat as 0 for that test.
+    Field name assumptions:
+      - netIncome (pnl)
+      - revenue or totalRevenue (pnl)
+      - grossProfit (pnl)
+      - cashFromOperations (cfs)  (also called operatingCashFlow in some APIs)
+      - totalAssets (bs)
+      - totalCurrentAssets, totalCurrentLiabilities (bs)
+      - longTermDebt or totalDebt (bs)
+      - totalStockholdersEquity (bs)
+      - sharesOutstanding or commonStockSharesOutstanding (pnl/bs)
+    """
+    # copy and sort
+    df = df.copy().sort_values(["symbol", "fiscal_year"]).reset_index(drop=True)
+
+    # canonicalize some column names / fallbacks
+    # helper to pick the first existing column, otherwise a NaN series
+    def pick_col(df_local, *names):
+        for n in names:
+            if n in df_local.columns:
+                return df_local[n]
+        return pd.Series([np.nan] * len(df_local), index=df_local.index)
+
+    df["netIncome"] = pick_col(df, "netIncome", "net_income", "NetIncome")
+    df["revenue"] = pick_col(df, "revenue", "totalRevenue", "sales")
+    df["grossProfit"] = pick_col(df, "grossProfit", "gross_profit")
+    # CFO fallback names
+    df["cashFromOperations"] = pick_col(df, "cashFromOperations", "operatingCashFlow", "cash_flow_from_operations")
+    # shares outstanding fudge
+    df["shares_outstanding"] = pick_col(df, "sharesOutstanding", "commonStockSharesOutstanding", "commonStock")
+
+    # ensure numeric types for fields used in math (coerce strings like "12345" -> numeric)
+    num_cols = ["netIncome", "revenue", "grossProfit", "cashFromOperations", "totalAssets",
+                "totalCurrentAssets", "totalCurrentLiabilities", "longTermDebt", "totalDebt",
+                "shares_outstanding"]
+    for c in num_cols:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    # base ratios
+    df["roa"] = safe_div(df["netIncome"].replace({None: np.nan}), df["totalAssets"].replace({None: np.nan}))
+    df["gross_margin"] = safe_div(df["grossProfit"].replace({None: np.nan}), df["revenue"].replace({None: np.nan}))
+    df["asset_turnover"] = safe_div(df["revenue"].replace({None: np.nan}), df["totalAssets"].replace({None: np.nan}))
+    df["current_ratio"] = safe_div(df["totalCurrentAssets"].replace({None: np.nan}), df["totalCurrentLiabilities"].replace({None: np.nan}))
+    # leverage measure: prefer longTermDebt else totalDebt
+    df["debt_for_lev"] = df.get("longTermDebt").fillna(df.get("totalDebt"))
+
+    # shift lags within symbol
+    grouped = df.groupby("symbol")
+    for col in ["roa", "netIncome", "cashFromOperations", "debt_for_lev", "totalAssets",
+                "current_ratio", "shares_outstanding", "gross_margin", "asset_turnover"]:
+        df[f"{col}_lag"] = grouped[col].shift(1)
+
+    # Compute flags conservatively (NaN => False)
+    def flag(cond):
+        return cond.fillna(False).astype(int)
+
+    flags = {}
+    flags["f_roa_pos"] = flag(df["roa"] > 0)
+    flags["f_cfo_pos"] = flag(df["cashFromOperations"] > 0)
+    flags["f_roa_up"] = flag(df["roa"] > df["roa_lag"])
+
+    # accruals: CFO > Net Income (simple variant)
+    flags["f_accruals"] = flag(df["cashFromOperations"] > df["netIncome"])
+
+    # leverage down: debt/totalAssets decreased vs prior year
+    lev = safe_div(df["debt_for_lev"].replace({None: np.nan}), df["totalAssets"].replace({None: np.nan}))
+    lev_lag = safe_div(df["debt_for_lev_lag"].replace({None: np.nan}), df["totalAssets_lag"].replace({None: np.nan}))
+    flags["f_leverage_down"] = flag(pd.Series(lev) < pd.Series(lev_lag))
+
+    flags["f_cr_up"] = flag(df["current_ratio"] > df["current_ratio_lag"])
+    flags["f_no_new_shares"] = flag(df["shares_outstanding"] <= df["shares_outstanding_lag"])
+    flags["f_gross_margin_up"] = flag(df["gross_margin"] > df["gross_margin_lag"])
+    flags["f_asset_turnover_up"] = flag(df["asset_turnover"] > df["asset_turnover_lag"])
+
+    # attach flags
+    for k, v in flags.items():
+        df[k] = v
+
+    flag_cols = list(flags.keys())
+    df["f_score"] = df[flag_cols].sum(axis=1)
+
+    # Keep a concise output
+    out_cols = ["symbol", "fiscal_year", "f_score"] + flag_cols + [
+        "roa", "cashFromOperations", "netIncome", "current_ratio", "debt_for_lev",
+        "gross_margin", "asset_turnover", "shares_outstanding"
+    ]
+    # some of these may not exist; filter
+    out_cols = [c for c in out_cols if c in df.columns]
+
+    return df[out_cols]
+
+# ---------- Display results in table format ----------
+def display_fscore_table(df_f: pd.DataFrame):
+    """Pretty-print F-score results in tabular format"""
+    if df_f.empty:
+        print("No F-score results to display")
+        return
+    
+    print("\n" + "="*140)
+    print(f"Piotroski F-Score Results for {df_f['symbol'].iloc[0]}")
+    print("="*140)
+    
+    # Select key columns for display
+    display_cols = ['symbol', 'fiscal_year', 'f_score', 'f_roa_pos', 'f_cfo_pos', 'f_roa_up', 
+                    'f_accruals', 'f_leverage_down', 'f_cr_up', 'f_no_new_shares', 
+                    'f_gross_margin_up', 'f_asset_turnover_up']
+    
+    # Filter to columns that exist
+    display_cols = [c for c in display_cols if c in df_f.columns]
+    
+    # Sort by fiscal_year descending for readability
+    df_display = df_f[display_cols].sort_values('fiscal_year', ascending=False)
+    
+    # Print the table
+    print(df_display.to_string(index=False))
+    
+    print("\n" + "="*140)
+    print("Signal Explanation:")
+    print("  f_roa_pos: ROA > 0 (profitable)")
+    print("  f_cfo_pos: Operating cash flow > 0 (cash generation)")
+    print("  f_roa_up: ROA improved vs prior year")
+    print("  f_accruals: CFO > Net Income (quality earnings)")
+    print("  f_leverage_down: Debt ratio decreased")
+    print("  f_cr_up: Current ratio improved (better liquidity)")
+    print("  f_no_new_shares: No share dilution")
+    print("  f_gross_margin_up: Gross margin improved")
+    print("  f_asset_turnover_up: Asset efficiency improved")
+    print("\nF-Score Interpretation (0-9 scale):")
+    print("  0-3  : Poor financial health")
+    print("  4-6  : Moderate financial health")
+    print("  7-9  : Strong financial health")
+    print("="*140)
+    
+    # Calculate and display final score summary
+    latest_row = df_f.sort_values('fiscal_year', ascending=False).iloc[0]
+    latest_fscore = int(latest_row['f_score'])
+    latest_year = int(latest_row['fiscal_year'])
+    avg_fscore = df_f['f_score'].mean()
+    
+    if latest_fscore >= 7:
+        health = "STRONG ✅"
+    elif latest_fscore >= 4:
+        health = "MODERATE 📊"
+    else:
+        health = "POOR ⚠️"
+    
+    print(f"\n📈 FINAL F-SCORE SUMMARY: {df_f['symbol'].iloc[0]}")
+    print(f"   Latest F-Score (FY{latest_year}): {latest_fscore}/9 — {health}")
+    print(f"   Average F-Score (all years): {avg_fscore:.2f}/9")
+    print("="*140 + "\n")
+
+# ---------- Save fscore results ----------
+def save_fscore_df(df_f: pd.DataFrame):
+    """Persist computed fscore table and display results"""
+    if df_f.empty:
+        logger.warning("No fscore data to save")
+        return
+    # display results first
+    display_fscore_table(df_f)
+    
+    # add computed_at
+    df = df_f.copy()
+    df["computed_at"] = pd.Timestamp.utcnow()
+    # serialize flags to JSON column for readability too
+    # but we'll store every column as is for analytic convenience
+    df.to_sql("fscore", engine, if_exists="append", index=False)
+    logger.info("Saved %d fscore rows", len(df))
+
+# ---------- End-to-end runner for one symbol ----------
+def process_symbol(symbol: str, persist_raw=True):
+    logger.info("Processing %s", symbol)
+
+    # fetch endpoints
+    try:
+        bs_json = fetch_balancesheet(symbol)
+        pnl_json = fetch_pnl(symbol)
+        cfs_json = fetch_cfs(symbol)
+    except Exception as e:
+        logger.error("Skipping %s due to fetch error: %s", symbol, e)
+        return
+
+    if persist_raw:
+        try:
+            save_raw_json(symbol, "balancesheet", bs_json)
+            save_raw_json(symbol, "pnl", pnl_json)
+            save_raw_json(symbol, "cfs", cfs_json)
+        except Exception as e:
+            logger.warning("Could not save raw JSON: %s", e)
+
+    # normalize records to DataFrames
+    bs_records = bs_json.get("data", {}).get("records", []) if isinstance(bs_json, dict) else []
+    pnl_records = pnl_json.get("data", {}).get("records", []) if isinstance(pnl_json, dict) else []
+    cfs_records = cfs_json.get("data", {}).get("records", []) if isinstance(cfs_json, dict) else []
+
+    df_bs = records_to_df(bs_records, symbol, "bs")
+    df_pnl = records_to_df(pnl_records, symbol, "pnl")
+    df_cfs = records_to_df(cfs_records, symbol, "cfs")
+
+    if df_bs.empty and df_pnl.empty and df_cfs.empty:
+        logger.warning("No records found for %s", symbol)
+        return
+
+    merged = build_financials_df(df_bs, df_pnl, df_cfs)
+
+    # optionally filter out very recent fiscal_years based on release lag:
+    # if fiscal_year corresponds to date within RELEASE_LAG_DAYS, drop it.
+    # since records don't include a 'published_at' in schema, we conservatively keep all.
+    # If you have a 'filed_date' or 'reported_date' field, add a filter here.
+
+    scored = compute_fscore_df(merged)
+    if scored.empty:
+        logger.warning("No scored rows for %s", symbol)
+        return
+
+    save_fscore_df(scored)
+    logger.info("Completed %s: saved %d scored rows", symbol, len(scored))
+
+# ---------- CLI ----------
+def main(args: List[str]):
+    if len(args) < 2:
+        print("Usage: python piotroski_pipeline.py SYMBOL1 SYMBOL2 ...")
+        sys.exit(1)
+    symbols = args[1:]
+    for s in symbols:
+        try:
+            process_symbol(s)
+            # naive rate limit protection
+            time.sleep(0.5)
+        except Exception as e:
+            logger.exception("Error processing %s: %s", s, e)
+
+if __name__ == "__main__":
+    main(sys.argv)
